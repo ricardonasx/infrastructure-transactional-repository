@@ -154,6 +154,49 @@ set -- $(tune 262144 2500)
 [ "$9" = false ] && ! warned "NOT ENOUGH MEMORY" && ok "a budget that fits neither fails nor warns of a shortfall" \
 	|| bad "a budget that fits reported failed '$9' or a shortfall"
 
+# 6f. A standby keeps usable shared buffers. The case is a production one: a 32048 MB replica whose
+# primary has 1500 connections and 13385 locks per transaction, itself set to 16384. 7.4.1 gave it
+# 128 kB, and queries and WAL replay failed with "no unpinned buffers available".
+standby="MAX_CONNECTIONS_MIN=1500 MAX_LOCKS_PER_TRANSACTION_MIN=16384 MAX_WORKER_PROCESSES_MIN=10 MAX_WAL_SENDERS_MIN=75"
+floor_5=$(( 32048 * 1024 * 5 / 100 ))
+# shellcheck disable=SC2046,SC2086
+set -- $(tunevars 32048 1500 "SHARED_BUFFERS WORK_MEM MAINTENANCE_WORK_MEM LOGICAL_DECODING_WORK_MEM MAX_CONNECTIONS MAX_LOCKS_PER_TRANSACTION" ${standby})
+if [ "${1:-0}" -ge "${floor_5}" ] && valid "$1" "$2" "$3" "$4" && [ "$5" = 1500 ] && [ "$6" = 16384 ]
+then ok "a standby with its primary's lock table keeps 5% in shared buffers ($1 kB) and the primary's floors"
+else bad "standby with its primary's lock table: got '$*', wanted shared_buffers of at least ${floor_5}"
+fi
+# With the predicate locks its init sets, the lock table shrinks and the reserve is kept too.
+# shellcheck disable=SC2046,SC2086
+set -- $(tunevars 32048 1500 "SHARED_BUFFERS ACTUAL_RESERVED_MEMORY_PERC MAX_LOCKS_PER_TRANSACTION POSTGRES_TUNED_CMD" ${standby} MAX_PRED_LOCKS_PER_TRANSACTION=10)
+if [ "${1:-0}" -ge "${floor_5}" ] && [ "${2:-0}" -ge 15 ] && [ "$3" = 16384 ] && ! warned "NOT ENOUGH MEMORY"
+then ok "10 predicate locks let that standby keep its reserve ($2%) with shared buffers of $1 kB"
+else bad "that standby with 10 predicate locks: shared_buffers '$1', reserve '$2'%, locks '$3'"
+fi
+case "$*" in
+	*"max_locks_per_transaction=16384"*"max_pred_locks_per_transaction=10 "*) ok "the predicate locks go to the server apart from the regular ones" ;;
+	*) bad "predicate locks not passed apart: $*" ;;
+esac
+# SHARED_BUFFERS_MIN_PERC sets the floor, is capped at SHARED_BUFFERS_PERC, and falls back to 5.
+for case in "8 8" "90 25" "abc 5"; do
+	# shellcheck disable=SC2086
+	set -- ${case}; given=$1; wanted=$(( 32048 * 1024 * $2 / 100 ))
+	# shellcheck disable=SC2086
+	got=$(tunevars 32048 1500 SHARED_BUFFERS ${standby} SHARED_BUFFERS_MIN_PERC="${given}")
+	[ "${got}" = "${wanted}" ] && ok "SHARED_BUFFERS_MIN_PERC=${given} gives a standby a floor of ${wanted} kB" \
+		|| bad "SHARED_BUFFERS_MIN_PERC=${given}: shared_buffers '${got}', wanted ${wanted}"
+done
+# A primary is not affected: no floor, and as many predicate locks as regular ones.
+[ "$(tune 4096 300 SHARED_BUFFERS_MIN_PERC=25)" = "$(tune 4096 300 SHARED_BUFFERS_MIN_PERC=0)" ] \
+	&& ok "SHARED_BUFFERS_MIN_PERC does not apply to a primary" || bad "SHARED_BUFFERS_MIN_PERC changed a primary"
+# shellcheck disable=SC2046
+set -- $(tunevars 262144 2500 "MAX_LOCKS_PER_TRANSACTION PRED_LOCKS_PER_TRANSACTION")
+is_number "$1" && [ "$1" = "$2" ] && ok "a primary gets as many predicate locks as regular ones ($1)" || bad "a primary got $1 locks and $2 predicate locks"
+# Below Postgres' minimum it is raised, and anything but a number is ignored, both with a warning.
+[ "$(tunevars 262144 2500 PRED_LOCKS_PER_TRANSACTION MAX_PRED_LOCKS_PER_TRANSACTION=5)" = 10 ] && warned "below Postgres' minimum of 10" \
+	&& ok "MAX_PRED_LOCKS_PER_TRANSACTION=5 is raised to 10 with a warning" || bad "MAX_PRED_LOCKS_PER_TRANSACTION=5 was not raised to 10"
+[ "$(tunevars 262144 2500 PRED_LOCKS_PER_TRANSACTION MAX_PRED_LOCKS_PER_TRANSACTION=abc)" = "$1" ] && warned "is not a whole number" \
+	&& ok "MAX_PRED_LOCKS_PER_TRANSACTION=abc is ignored with a warning" || bad "MAX_PRED_LOCKS_PER_TRANSACTION=abc was not ignored"
+
 # 6d. A primary whose fixed costs (here a lock table forced large) leave too little for the rest
 # lowers max_connections below what its memory would otherwise hold, rather than shrink shared
 # buffers to nothing, and keeps the reserve.

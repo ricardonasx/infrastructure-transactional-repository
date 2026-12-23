@@ -124,6 +124,17 @@ MAX_CONNECTIONS=$(( MAX_CONNECTIONS < PRIMARY_MAX_CONNECTIONS ? PRIMARY_MAX_CONN
 MAX_CONNECTIONS_MIN=${PRIMARY_MAX_CONNECTIONS:-0}
 MAX_LOCKS_PER_TRANSACTION_MIN=$(( MAX_LOCKS_PER_TRANSACTION_MIN < PRIMARY_MAX_LOCKS_PER_TRANSACTION ? PRIMARY_MAX_LOCKS_PER_TRANSACTION : MAX_LOCKS_PER_TRANSACTION_MIN ))
 
+# Predicate locks serve SERIALIZABLE transactions only, which a hot standby refuses, and they are
+# not among the settings it must keep at its primary's: at the tuner's default (as many as
+# max_locks_per_transaction) their table is about two fifths of the lock memory, reserved for
+# nothing. Only while this is a standby: once promoted, the next start sizes them as a primary's.
+# Older tuners ignore it.
+if [ -f "${PGDATA}/standby.signal" ]
+then
+	# shellcheck disable=SC2034  # read by psql_tune_cmd.sh
+	MAX_PRED_LOCKS_PER_TRANSACTION=${MAX_PRED_LOCKS_PER_TRANSACTION:-10}
+fi
+
 # Tune command.
 . ./psql_tune_cmd.sh
 

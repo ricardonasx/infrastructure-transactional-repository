@@ -122,6 +122,17 @@ else
 fi
 if [ "${REPLICA_CONNECTIONS:-0}" -ge "$PRIMARY_CONNECTIONS" ] && [ "${REPLICA_WORKERS:-0}" -ge "$PRIMARY_WORKERS" ] && [ "${REPLICA_LOCKS:-0}" -ge "$PRIMARY_LOCKS" ] && [ "${REPLICA_SENDERS:-0}" -ge "$PRIMARY_SENDERS" ]; then ok "its settings are raised to the primary's ($REPLICA_CONNECTIONS/$REPLICA_WORKERS/$REPLICA_LOCKS/$REPLICA_SENDERS)"; else bad "its settings are raised to the primary's (got ${REPLICA_CONNECTIONS:-?}/${REPLICA_WORKERS:-?}/${REPLICA_LOCKS:-?}/${REPLICA_SENDERS:-?})"; fi
 
+# 2a. A standby takes the minimum of predicate locks, which only SERIALIZABLE transactions use and it
+# refuses them, and keeps its floor of shared buffers. Only on bases whose tuner knows both.
+STANDBY_TUNER=false
+if docker run --rm --entrypoint sh "$IMAGE" -c 'grep -q SHARED_BUFFERS_FLOOR /opt/psql-script/psql_tune_cmd.sh' >/dev/null 2>&1; then STANDBY_TUNER=true; fi
+if $STANDBY_TUNER; then
+	if [ "$(setting "$REPLICA" max_pred_locks_per_transaction)" = 10 ] && [ "$(setting "$PRIMARY" max_pred_locks_per_transaction)" -gt 10 ]; then ok "the standby runs with 10 predicate locks, below its primary's"; else bad "the standby runs with 10 predicate locks, below its primary's (got $(setting "$REPLICA" max_pred_locks_per_transaction))"; fi
+	REPLICA_BUFFERS=$(sql "$REPLICA" "SELECT setting::bigint * 8 FROM pg_settings WHERE name = 'shared_buffers'")
+	REPLICA_MEMORY=$(docker exec "$REPLICA" printenv MAX_MEMORY)
+	if [ "${REPLICA_BUFFERS:-0}" -ge $(( REPLICA_MEMORY * 5 / 100 - 8 )) ]; then ok "the standby keeps 5% of its memory in shared buffers ($REPLICA_BUFFERS kB)"; else bad "the standby keeps 5% of its memory in shared buffers (got $REPLICA_BUFFERS kB)"; fi
+fi
+
 # 3. Data replicates.
 sql "$PRIMARY" "INSERT INTO replica_test_marker VALUES ('streamed');" >/dev/null
 # shellcheck disable=SC2034  # iteration only counts the retries
@@ -173,6 +184,9 @@ sql "$REPLICA" "SELECT pg_promote()" >/dev/null
 for iteration in $(seq 15); do [ "$(sql "$REPLICA" "SELECT pg_is_in_recovery()")" = f ] && break; sleep 1; done
 docker restart -t 20 "$REPLICA" >/dev/null
 if wait_ready "$REPLICA" && [ "$(sql "$REPLICA" "SELECT pg_is_in_recovery()")" = f ] && [ "$(setting "$REPLICA" max_connections)" = 100 ]; then ok "a promoted replica restarts tuned from its own size"; else bad "a promoted replica restarts tuned from its own size (max_connections=$(setting "$REPLICA" max_connections))"; fi
+if $STANDBY_TUNER; then
+	if [ "$(setting "$REPLICA" max_pred_locks_per_transaction)" = "$(setting "$REPLICA" max_locks_per_transaction)" ]; then ok "a promoted replica gets a primary's predicate locks back"; else bad "a promoted replica gets a primary's predicate locks back (got $(setting "$REPLICA" max_pred_locks_per_transaction))"; fi
+fi
 CHECK=$(replica_check "$REPLICA")
 if [ "${CHECK%%|*}" = 0 ] && [[ $CHECK == *"not a standby"* ]]; then ok "check: a promoted replica passes"; else bad "check: a promoted replica passes (got $CHECK)"; fi
 

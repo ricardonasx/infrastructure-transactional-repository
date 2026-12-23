@@ -64,7 +64,10 @@ psql_tune_memory() {
 	# fixed value large enough for a partitioned warehouse keeps a small database from
 	# starting at all, since the kernel kills the server before it can report anything.
 	# Measured at about 768 bytes, or three quarters of a kilobyte, for each lock slot of
-	# each connection, covering the predicate lock table along with the regular one.
+	# each connection, covering the predicate lock table along with the regular one: budgeted as
+	# 448 bytes for a regular lock and 320 for a predicate one (measured with postgres -C
+	# shared_memory_size on PostgreSQL 16 and 18: about 400 and 245), which only differ in number
+	# when MAX_PRED_LOCKS_PER_TRANSACTION is given (a standby, see psql_replica_init.sh).
 	TOTAL_LOCKS_MEMORY=$(( NON_RESERVED_MAX_MEMORY * TOTAL_LOCKS_MEMORY_PERC / 100 ))
 	MAX_LOCKS_PER_TRANSACTION=$(( TOTAL_LOCKS_MEMORY * 4 / (MAX_CONNECTIONS * 3) ))
 	MAX_LOCKS_PER_TRANSACTION=$(( MAX_LOCKS_PER_TRANSACTION > MAX_LOCKS_PER_TRANSACTION_MAX ? MAX_LOCKS_PER_TRANSACTION_MAX : MAX_LOCKS_PER_TRANSACTION ))
@@ -72,18 +75,20 @@ psql_tune_memory() {
 	# The table has a row for every other server process too, which takes memory the
 	# same way: it is counted, though max_locks_per_transaction stays sized for the
 	# connections alone.
-	TOTAL_LOCKS_MEMORY=$(( MAX_LOCKS_PER_TRANSACTION * (MAX_CONNECTIONS + SERVER_LOCK_SLOTS) * 3 / 4 ))
+	PRED_LOCKS_PER_TRANSACTION=${MAX_PRED_LOCKS_PER_TRANSACTION:-${MAX_LOCKS_PER_TRANSACTION}}
+	TOTAL_LOCKS_MEMORY=$(( (MAX_LOCKS_PER_TRANSACTION * 448 + PRED_LOCKS_PER_TRANSACTION * 320) * (MAX_CONNECTIONS + SERVER_LOCK_SLOTS) / 1024 ))
 
 	# Postgres' minimums (kB; max_locks_per_transaction in rows), so that a container too small
 	# for its budget still gets settings the server accepts rather than one that does not start.
 	WAL_BUFFERS=$(( WAL_BUFFERS < 64 ? 64 : WAL_BUFFERS ))
 	WAL_DECODE_BUFFER_SIZE=$(( WAL_DECODE_BUFFER_SIZE < 64 ? 64 : WAL_DECODE_BUFFER_SIZE ))
 	LOGICAL_DECODING_WORK_MEM=$(( LOGICAL_DECODING_WORK_MEM < 64 ? 64 : LOGICAL_DECODING_WORK_MEM ))
-	SHARED_BUFFERS=$(( SHARED_BUFFERS < 128 ? 128 : SHARED_BUFFERS ))
+	SHARED_BUFFERS=$(( SHARED_BUFFERS < SHARED_BUFFERS_FLOOR ? SHARED_BUFFERS_FLOOR : SHARED_BUFFERS ))
 	MAINTENANCE_WORK_MEM=$(( MAINTENANCE_WORK_MEM < 1024 ? 1024 : MAINTENANCE_WORK_MEM ))
 	TOTAL_MAINTENANCE_WORK_MEM=$(( MAINTENANCE_WORK_MEM * MAINTENANCE_PROCESSES ))
 	MAX_LOCKS_PER_TRANSACTION=$(( MAX_LOCKS_PER_TRANSACTION < 10 ? 10 : MAX_LOCKS_PER_TRANSACTION ))
-	TOTAL_LOCKS_MEMORY=$(( MAX_LOCKS_PER_TRANSACTION * (MAX_CONNECTIONS + SERVER_LOCK_SLOTS) * 3 / 4 ))
+	PRED_LOCKS_PER_TRANSACTION=${MAX_PRED_LOCKS_PER_TRANSACTION:-${MAX_LOCKS_PER_TRANSACTION}}
+	TOTAL_LOCKS_MEMORY=$(( (MAX_LOCKS_PER_TRANSACTION * 448 + PRED_LOCKS_PER_TRANSACTION * 320) * (MAX_CONNECTIONS + SERVER_LOCK_SLOTS) / 1024 ))
 
 	# Connections, and the other server processes in a term of their own: the private
 	# memory of each process plus the page tables for the part of shared buffers it maps.
@@ -387,6 +392,29 @@ psql_tune_cmd() {
 		MAX_CONNECTIONS_MIN=$(psql_tune_integer MAX_CONNECTIONS_MIN "${MAX_CONNECTIONS_MIN:-0}" 0)
 		MAX_CONNECTIONS_FLOOR=$(( SUPERUSER_RESERVED_CONNECTIONS + 5 ))
 		MAX_CONNECTIONS_FLOOR=$(( MAX_CONNECTIONS_MIN < MAX_CONNECTIONS_FLOOR ? MAX_CONNECTIONS_FLOOR : MAX_CONNECTIONS_MIN ))
+		# Shared buffers have a floor of their own on a standby: its connections and lock table are
+		# the primary's and cannot shrink, so the budget would take everything from shared buffers,
+		# down to Postgres' 128 kB. That is 16 buffers, with which the server starts and then fails:
+		# "no unpinned buffers available" on a few queries at once, and on WAL replay, which stops
+		# the standby. A primary lowers max_connections instead and does not get there.
+		SHARED_BUFFERS_MIN_PERC=$(psql_tune_integer SHARED_BUFFERS_MIN_PERC "${SHARED_BUFFERS_MIN_PERC:-5}" 5)
+		SHARED_BUFFERS_MIN_PERC=$(( SHARED_BUFFERS_MIN_PERC > SHARED_BUFFERS_PERC ? SHARED_BUFFERS_PERC : SHARED_BUFFERS_MIN_PERC ))
+		SHARED_BUFFERS_FLOOR=128
+		if [ "${MAX_CONNECTIONS_MIN}" -gt 0 ]
+		then
+			SHARED_BUFFERS_FLOOR=$(( MAX_MEMORY * SHARED_BUFFERS_MIN_PERC / 100 ))
+			SHARED_BUFFERS_FLOOR=$(( SHARED_BUFFERS_FLOOR < 128 ? 128 : SHARED_BUFFERS_FLOOR ))
+		fi
+		# Predicate locks per transaction; empty means as many as max_locks_per_transaction.
+		if [ -n "${MAX_PRED_LOCKS_PER_TRANSACTION}" ]
+		then
+			MAX_PRED_LOCKS_PER_TRANSACTION=$(psql_tune_integer MAX_PRED_LOCKS_PER_TRANSACTION "${MAX_PRED_LOCKS_PER_TRANSACTION}" "")
+			if [ -n "${MAX_PRED_LOCKS_PER_TRANSACTION}" ] && [ "${MAX_PRED_LOCKS_PER_TRANSACTION}" -lt 10 ]
+			then
+				echo "WARN: MAX_PRED_LOCKS_PER_TRANSACTION=${MAX_PRED_LOCKS_PER_TRANSACTION} is below Postgres' minimum of 10; using 10." >&2
+				MAX_PRED_LOCKS_PER_TRANSACTION=10
+			fi
+		fi
 		CONNECTIONS_MEMORY_CAPPED=false
 		if [ ${MAX_CONNECTIONS_FLOOR} -gt ${MAX_CONNECTIONS_FIT} ]
 		then
@@ -562,7 +590,7 @@ psql_tune_cmd() {
  -c default_statistics_target=500 \
  -c jit=on \
  -c max_locks_per_transaction=${MAX_LOCKS_PER_TRANSACTION} \
- -c max_pred_locks_per_transaction=${MAX_LOCKS_PER_TRANSACTION} \
+ -c max_pred_locks_per_transaction=${PRED_LOCKS_PER_TRANSACTION} \
  -c max_pred_locks_per_page=3 \
  -c max_pred_locks_per_relation=128 \
  -c max_standby_streaming_delay=2h \

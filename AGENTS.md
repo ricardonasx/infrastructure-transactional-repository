@@ -144,7 +144,12 @@ refusing connections meanwhile; every client then reconnects at once. Ending one
   `max_locks_per_transaction` while `hot_standby` is on (PostgreSQL pauses or refuses recovery):
   `psql_replica_init.sh` reads them from `pg_control` and passes them as floors, and only the
   rest shrinks. A replica much smaller than its primary therefore runs without its reserve; give it
-  memory, or lower those settings on the primary. `POSTGRES_TUNE_FAILED` is never set by a
+  memory, or lower those settings on the primary. Two things keep such a standby usable:
+  `shared_buffers` stays at `SHARED_BUFFERS_MIN_PERC` (5) of the limit or more, even at the
+  reserve's cost (at Postgres' 128 kB minimum it starts, then fails queries and WAL replay with
+  `no unpinned buffers available`), and `MAX_PRED_LOCKS_PER_TRANSACTION` is 10, since a standby
+  refuses the `SERIALIZABLE` transactions predicate locks serve (empty elsewhere: as many as
+  `max_locks_per_transaction`). A promoted standby gets a primary's value at its next start. `POSTGRES_TUNE_FAILED` is never set by a
   shortfall any more.
 - **PostgreSQL 18 only, by default.** The memory guard and OOM targeting are simulated and
   enabled in `Dockerfile7` only. `Dockerfile3`..`6` ship them with `MEMORY_GUARD_ENABLED=false` and
